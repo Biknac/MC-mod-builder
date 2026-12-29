@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 echo ============================================
-echo   Universal Slabs 1.21.1 (NeoForge) Builder
+echo   Universal Slabs 1.1.0 (NeoForge 1.21.1)
 echo ============================================
 echo.
 
@@ -48,5 +48,5 @@ if %ERRORLEVEL% neq 0 (
 echo.
 echo [OK] Готово! Файл мода лежить у папці: build\libs\
 dir /b build\libs\*.jar 2>nul
-echo Скопіюйте universalslabs-1.0.0.jar (не sources) у папку mods вашого профілю Minecraft 1.21.1 (NeoForge).
+echo Скопіюйте universalslabs-1.1.0.jar (не sources) у папку mods вашого профілю Minecraft 1.21.1 (NeoForge).
 pause

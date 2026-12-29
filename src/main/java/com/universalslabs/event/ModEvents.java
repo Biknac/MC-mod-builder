@@ -3,7 +3,6 @@ package com.universalslabs.event;
 import com.universalslabs.ModConfig;
 import com.universalslabs.block.SlabHostBlock;
 import com.universalslabs.block.entity.SlabHostBlockEntity;
-import com.universalslabs.registry.ModBlocks;
 import com.universalslabs.util.SlabDetector;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -20,6 +19,7 @@ import net.minecraft.world.item.SpawnEggItem;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -47,11 +47,14 @@ public class ModEvents {
         ItemStack stack = event.getItemStack();
         if (stack.isEmpty()) return;
 
-        if (!SlabDetector.isBottomSlab(level, pos, state)) return;
+        boolean isSlab = SlabDetector.isBottomSlab(level, pos, state);
+        boolean isCap = !isSlab && SlabDetector.canStackOnCap(level, pos, state);
+        if (!isSlab && !isCap) return;
         if (!level.getBlockState(pos.above()).canBeReplaced()) return;
 
         Item item = stack.getItem();
 
+        // 1. Track entity-spawning items on both bottom slabs and stacked SlabCapBlock surfaces
         if (ModConfig.ENABLE_ENTITY_SNAPPING.get() && isLikelyEntityItem(item)) {
             if (!level.isClientSide) {
                 PENDING_SNAPS.add(new PendingEntitySnap(level, pos.immutable(), level.getGameTime() + 2));
@@ -59,16 +62,29 @@ public class ModEvents {
             return;
         }
 
+        // For SlabCapBlock without sneaking, let SlabCapBlock.useItemOn run first so chests/furnaces/doors
+        // open normally and non-interactive blocks (like stripped logs) stack flush inside useItemOn.
+        if (isCap && !player.isShiftKeyDown()) {
+            if (ModConfig.ENABLE_ENTITY_SNAPPING.get() && !level.isClientSide && !(item instanceof BlockItem)) {
+                PENDING_SNAPS.add(new PendingEntitySnap(level, pos.immutable(), level.getGameTime() + 2));
+            }
+            return;
+        }
+
+        // 2. Mount BlockItem (normal bottom slab OR sneaking onto a SlabCapBlock)
         if (item instanceof BlockItem blockItem) {
             Block blockToPlace = blockItem.getBlock();
-            if (blockToPlace == state.getBlock() && !player.isShiftKeyDown()) {
+            if (isSlab && blockToPlace == state.getBlock() && !player.isShiftKeyDown()) {
                 return;
             }
             if (!SlabDetector.isMountableBlock(blockToPlace)) return;
             if (ModConfig.REQUIRE_SNEAK_FOR_BLOCKS.get() && !player.isShiftKeyDown()) return;
 
-            boolean mounted = SlabHostBlock.tryMountBlock(null, blockItem, stack, level, pos,
-                    player, event.getHand(), event.getHitVec(), false);
+            boolean mounted = isCap
+                    ? SlabHostBlock.tryMountOnCap(blockItem, stack, level, pos,
+                            player, event.getHand(), event.getHitVec())
+                    : SlabHostBlock.tryMountBlock(null, blockItem, stack, level, pos,
+                            player, event.getHand(), event.getHitVec(), false, false);
             event.setCanceled(true);
             event.setCancellationResult(mounted
                     ? InteractionResult.sidedSuccess(level.isClientSide)
@@ -76,12 +92,13 @@ public class ModEvents {
             return;
         }
 
+        // 3. Place loose items onto slab or cap surface
         if (!ModConfig.REQUIRE_SNEAK_FOR_ITEMS.get() || player.isShiftKeyDown()) {
             Vec3 hitLoc = event.getHitVec().getLocation();
             if (!level.isClientSide) {
-                level.setBlock(pos, ModBlocks.SLAB_HOST.get().defaultBlockState(), Block.UPDATE_ALL);
-                if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
-                    host.setBaseSlabState(state);
+                SlabHostBlockEntity host = SlabHostBlock.ensureHost(
+                        level, pos, isCap ? Blocks.AIR.defaultBlockState() : state, null, isCap);
+                if (host != null) {
                     SlabHostBlock.placeLooseItem(host, stack, pos, hitLoc, player);
                 }
             }

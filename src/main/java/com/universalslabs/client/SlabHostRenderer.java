@@ -6,9 +6,12 @@ import com.universalslabs.block.entity.SlabHostBlockEntity;
 import com.universalslabs.util.PlacedItem;
 import com.universalslabs.util.SlabDelegationContext;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.Sheets;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
@@ -16,6 +19,7 @@ import net.minecraft.client.renderer.blockentity.BlockEntityRendererProvider;
 import net.minecraft.client.renderer.entity.ItemRenderer;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.level.Level;
@@ -27,11 +31,13 @@ import net.neoforged.neoforge.client.model.data.ModelData;
 
 public class SlabHostRenderer implements BlockEntityRenderer<SlabHostBlockEntity> {
     private final BlockRenderDispatcher blockRenderer;
+    private final BlockColors blockColors;
     private final ItemRenderer itemRenderer;
     private final BlockEntityRenderDispatcher beRendererDispatcher;
 
     public SlabHostRenderer(BlockEntityRendererProvider.Context context) {
         this.blockRenderer = context.getBlockRenderDispatcher();
+        this.blockColors = Minecraft.getInstance().getBlockColors();
         this.itemRenderer = Minecraft.getInstance().getItemRenderer();
         this.beRendererDispatcher = context.getBlockEntityRenderDispatcher();
     }
@@ -45,11 +51,15 @@ public class SlabHostRenderer implements BlockEntityRenderer<SlabHostBlockEntity
         BlockPos pos = host.getBlockPos();
         BlockPos abovePos = pos.above(1);
         BlockPos upperPos = pos.above(2);
-        int upperLight = LevelRenderer.getLightColor(level, abovePos);
-        RandomSource random = RandomSource.create();
 
-        // 1. Base bottom slab
-        renderBlockState(level, host.getBaseSlabState(), pos, poseStack, bufferSource, packedOverlay, random);
+        // 1. Base bottom slab (skipped for capBacked stacked hosts since the host below already rendered it)
+        if (!host.isCapBacked()) {
+            BlockState base = host.getBaseSlabState();
+            int baseLight = computeSafeLight(level, pos, abovePos, base);
+            renderBlockState(level, base, pos, poseStack, bufferSource, baseLight, packedOverlay);
+        }
+
+        int upperLight = computeSafeLight(level, abovePos, pos, host.getMountedState());
 
         // 2. Lower mounted block (or LOWER half of door / double plant, or FOOT/HEAD half of bed)
         BlockState mounted = host.getMountedState();
@@ -58,10 +68,9 @@ public class SlabHostRenderer implements BlockEntityRenderer<SlabHostBlockEntity
             poseStack.translate(0.0, 0.5, 0.0);
 
             if (mounted.getRenderShape() == RenderShape.MODEL) {
-                renderBlockState(level, mounted, abovePos, poseStack, bufferSource, packedOverlay, random);
+                renderBlockState(level, mounted, abovePos, poseStack, bufferSource, upperLight, packedOverlay);
             }
 
-            // Dynamic BlockEntity renderers (beds, chests, enchanting tables, modded machines)
             BlockEntity vbe = host.getMountedBlockEntity();
             if (vbe != null) {
                 BlockEntityRenderer<BlockEntity> renderer = beRendererDispatcher.getRenderer(vbe);
@@ -79,13 +88,14 @@ public class SlabHostRenderer implements BlockEntityRenderer<SlabHostBlockEntity
         // 3. Upper half of vertical two-block objects (doors, double plants) at y + 1.5
         BlockState upperMounted = host.getUpperMountedState();
         if (!upperMounted.isAir() && upperMounted.getRenderShape() == RenderShape.MODEL) {
+            int topLight = computeSafeLight(level, upperPos, abovePos, upperMounted);
             poseStack.pushPose();
             poseStack.translate(0.0, 1.5, 0.0);
-            renderBlockState(level, upperMounted, upperPos, poseStack, bufferSource, packedOverlay, random);
+            renderBlockState(level, upperMounted, upperPos, poseStack, bufferSource, topLight, packedOverlay);
             poseStack.popPose();
         }
 
-        // 4. Loose items placed directly onto the slab surface
+        // 4. Loose items placed directly onto the slab/cap surface
         for (PlacedItem item : host.getPlacedItems()) {
             if (item.stack().isEmpty()) continue;
             poseStack.pushPose();
@@ -102,17 +112,75 @@ public class SlabHostRenderer implements BlockEntityRenderer<SlabHostBlockEntity
         }
     }
 
-    private void renderBlockState(Level level, BlockState state, BlockPos lightPos, PoseStack poseStack,
-                                  MultiBufferSource bufferSource, int packedOverlay, RandomSource random) {
+    /**
+     * Uses entity-format block sheets (Sheets.cutoutBlockSheet / translucentCullBlockSheet)
+     * with ModelBlockRenderer.renderModel so faces touching adjacent slabs/blocks never suffer
+     * pitch-black chunk-AO sampling bugs, while preserving BlockColors (redstone, grass, plants).
+     */
+    private void renderBlockState(Level level, BlockState state, BlockPos colorPos, PoseStack poseStack,
+                                  MultiBufferSource bufferSource, int packedLight, int packedOverlay) {
         if (state.isAir() || state.getRenderShape() != RenderShape.MODEL) return;
         BakedModel model = blockRenderer.getBlockModel(state);
-        long seed = state.getSeed(lightPos);
-        for (RenderType renderType : model.getRenderTypes(state, random, ModelData.EMPTY)) {
-            blockRenderer.getModelRenderer().tesselateBlock(
-                    level, model, state, lightPos, poseStack,
-                    bufferSource.getBuffer(renderType), false,
-                    random, seed, packedOverlay, ModelData.EMPTY, renderType);
+        RandomSource random = RandomSource.create(state.getSeed(colorPos));
+
+        int tint = blockColors.getColor(state, level, colorPos, 0);
+        float r = 1.0F;
+        float g = 1.0F;
+        float b = 1.0F;
+        if (tint != -1) {
+            r = (float) ((tint >> 16) & 0xFF) / 255.0F;
+            g = (float) ((tint >> 8) & 0xFF) / 255.0F;
+            b = (float) (tint & 0xFF) / 255.0F;
         }
+
+        for (RenderType chunkType : model.getRenderTypes(state, random, ModelData.EMPTY)) {
+            RenderType entityType = toEntityRenderType(chunkType);
+            blockRenderer.getModelRenderer().renderModel(
+                    poseStack.last(),
+                    bufferSource.getBuffer(entityType),
+                    state, model,
+                    r, g, b,
+                    packedLight, packedOverlay,
+                    ModelData.EMPTY,
+                    chunkType);
+        }
+    }
+
+    private static RenderType toEntityRenderType(RenderType chunkType) {
+        if (chunkType == RenderType.translucent() || chunkType == RenderType.tripwire()) {
+            return Sheets.translucentCullBlockSheet();
+        }
+        return Sheets.cutoutBlockSheet();
+    }
+
+    private static int computeSafeLight(Level level, BlockPos primaryPos, BlockPos fallbackPos, BlockState state) {
+        int emissive = state.isAir() ? 0 : state.getLightEmission(level, primaryPos);
+        if (emissive >= 15) return LightTexture.FULL_BRIGHT;
+
+        int packed = LevelRenderer.getLightColor(level, primaryPos);
+        int sky = LightTexture.sky(packed);
+        int blk = LightTexture.block(packed);
+
+        if (sky == 0 && blk == 0) {
+            int fb = LevelRenderer.getLightColor(level, fallbackPos);
+            sky = Math.max(sky, LightTexture.sky(fb));
+            blk = Math.max(blk, LightTexture.block(fb));
+        }
+
+        if (sky == 0 && blk == 0) {
+            for (Direction dir : Direction.values()) {
+                BlockPos nPos = primaryPos.relative(dir);
+                BlockState nState = level.getBlockState(nPos);
+                if (!nState.isSolidRender(level, nPos)) {
+                    int nLight = LevelRenderer.getLightColor(level, nPos);
+                    sky = Math.max(sky, LightTexture.sky(nLight));
+                    blk = Math.max(blk, LightTexture.block(nLight));
+                }
+            }
+        }
+
+        blk = Math.max(blk, emissive);
+        return LightTexture.pack(blk, sky);
     }
 
     @Override

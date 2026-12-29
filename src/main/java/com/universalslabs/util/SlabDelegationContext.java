@@ -35,10 +35,6 @@ public final class SlabDelegationContext {
         return new Handle(deque, 1);
     }
 
-    /**
-     * Delegates both halves of a horizontal multi-block (such as BedBlock FOOT + HEAD)
-     * so vanilla/modded logic and DoubleBlockCombiner see both real states at once.
-     */
     public static Handle enterPair(Level level, SlabHostBlockEntity primary, @Nullable SlabHostBlockEntity partner) {
         return enterPair(level, primary, partner, false);
     }
@@ -58,10 +54,6 @@ public final class SlabDelegationContext {
         return new Handle(deque, count);
     }
 
-    /**
-     * Delegates a primary block and intercepts setBlock/getBlockState on an auxiliary position
-     * (e.g. pos.above() during setPlacedBy of modded two-block-tall structures).
-     */
     public static Handle enterWithSuppressedNeighbor(Level level, SlabHostBlockEntity primary,
                                                      BlockPos neighborPos, BlockState neighborState) {
         Deque<Frame> deque = FRAMES.get();

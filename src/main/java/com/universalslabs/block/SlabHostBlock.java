@@ -26,6 +26,7 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.RenderShape;
@@ -74,6 +75,22 @@ public class SlabHostBlock extends Block implements EntityBlock {
         return RenderShape.INVISIBLE;
     }
 
+    // Prevent full-cube VoxelShapes on mounted blocks from darkening neighbors or casting black AO shadows
+    @Override
+    protected float getShadeBrightness(BlockState state, BlockGetter level, BlockPos pos) {
+        return 1.0F;
+    }
+
+    @Override
+    protected boolean propagatesSkylightDown(BlockState state, BlockGetter level, BlockPos pos) {
+        return true;
+    }
+
+    @Override
+    protected boolean useShapeForLightOcclusion(BlockState state) {
+        return false;
+    }
+
     @Override
     protected FluidState getFluidState(BlockState state) {
         return Fluids.EMPTY.defaultFluidState();
@@ -82,7 +99,7 @@ public class SlabHostBlock extends Block implements EntityBlock {
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
         if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
-            VoxelShape base = host.getBaseSlabState().getShape(level, pos, context);
+            VoxelShape base = host.getBaseShape(level, pos, context, false);
             if (!host.getMountedState().isAir()) {
                 VoxelShape mounted;
                 if (level instanceof Level lvl) {
@@ -102,7 +119,7 @@ public class SlabHostBlock extends Block implements EntityBlock {
     @Override
     protected VoxelShape getCollisionShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
         if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
-            VoxelShape base = host.getBaseSlabState().getCollisionShape(level, pos, context);
+            VoxelShape base = host.getBaseShape(level, pos, context, true);
             if (!host.getMountedState().isAir()) {
                 VoxelShape mounted;
                 if (level instanceof Level lvl) {
@@ -122,7 +139,7 @@ public class SlabHostBlock extends Block implements EntityBlock {
     @Override
     public int getLightEmission(BlockState state, BlockGetter level, BlockPos pos) {
         if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
-            int light = host.getBaseSlabState().getLightEmission(level, pos);
+            int light = host.isCapBacked() ? 0 : host.getBaseSlabState().getLightEmission(level, pos);
             if (!host.getMountedState().isAir()) {
                 light = Math.max(light, host.getMountedState().getLightEmission(level, pos));
             }
@@ -140,7 +157,14 @@ public class SlabHostBlock extends Block implements EntityBlock {
             if (!host.getMountedState().isAir()) {
                 return host.getMountedState().getSoundType(level, pos, entity);
             }
-            return host.getBaseSlabState().getSoundType(level, pos, entity);
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null && !below.getMountedState().isAir()) {
+                    return below.getMountedState().getSoundType(level, pos.below(), entity);
+                }
+            } else {
+                return host.getBaseSlabState().getSoundType(level, pos, entity);
+            }
         }
         return super.getSoundType(state, level, pos, entity);
     }
@@ -212,6 +236,12 @@ public class SlabHostBlock extends Block implements EntityBlock {
 
         double hitY = hit.getLocation().y - pos.getY();
         if (hitY < 0.49) {
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null && !below.getMountedState().isAir()) {
+                    return interactWithMountedItemOn(below, stack, level, pos.below(), player, hand, hit);
+                }
+            }
             return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
 
@@ -222,7 +252,7 @@ public class SlabHostBlock extends Block implements EntityBlock {
         if (!stack.isEmpty()) {
             if (stack.getItem() instanceof BlockItem blockItem && SlabDetector.isMountableBlock(blockItem.getBlock())) {
                 if (!ModConfig.REQUIRE_SNEAK_FOR_BLOCKS.get() || player.isShiftKeyDown()) {
-                    if (tryMountBlock(host, blockItem, stack, level, pos, player, hand, hit, true)) {
+                    if (tryMountBlock(host, blockItem, stack, level, pos, player, hand, hit, true, host.isCapBacked())) {
                         return ItemInteractionResult.sidedSuccess(level.isClientSide);
                     }
                     return ItemInteractionResult.FAIL;
@@ -248,6 +278,12 @@ public class SlabHostBlock extends Block implements EntityBlock {
 
         double hitY = hit.getLocation().y - pos.getY();
         if (hitY < 0.49) {
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null && !below.getMountedState().isAir()) {
+                    return interactWithMountedWithoutItem(below, level, pos.below(), player, hit);
+                }
+            }
             return InteractionResult.PASS;
         }
 
@@ -297,26 +333,46 @@ public class SlabHostBlock extends Block implements EntityBlock {
         }
     }
 
+    /**
+     * Upgrades a SlabCapBlock(offset=1) into a capBacked SlabHostBlock and mounts a block flush onto y + 1.5.
+     */
+    public static boolean tryMountOnCap(BlockItem blockItem, ItemStack stack, Level level, BlockPos capPos,
+                                        Player player, InteractionHand hand, BlockHitResult hit) {
+        return tryMountBlock(null, blockItem, stack, level, capPos, player, hand, hit, false, true);
+    }
+
     public static boolean tryMountBlock(@Nullable SlabHostBlockEntity existingHost, BlockItem blockItem,
                                         ItemStack stack, Level level, BlockPos pos, Player player,
                                         InteractionHand hand, BlockHitResult hit, boolean alreadyHosted) {
+        return tryMountBlock(existingHost, blockItem, stack, level, pos, player, hand, hit, alreadyHosted,
+                existingHost != null && existingHost.isCapBacked());
+    }
+
+    public static boolean tryMountBlock(@Nullable SlabHostBlockEntity existingHost, BlockItem blockItem,
+                                        ItemStack stack, Level level, BlockPos pos, Player player,
+                                        InteractionHand hand, BlockHitResult hit,
+                                        boolean alreadyHosted, boolean capBacked) {
         Block block = blockItem.getBlock();
         BlockState defaultState = block.defaultBlockState();
 
         if (SlabDetector.isBedBlock(block, defaultState)) {
-            return tryMountBed(existingHost, block, stack, level, pos, player, alreadyHosted);
+            return tryMountBed(existingHost, block, stack, level, pos, player, alreadyHosted, capBacked);
         }
         if (SlabDetector.isVerticalDoubleBlock(block, defaultState)) {
-            return tryMountVerticalDouble(existingHost, blockItem, stack, level, pos, player, hand, hit, alreadyHosted);
+            return tryMountVerticalDouble(existingHost, blockItem, stack, level, pos, player, hand, hit,
+                    alreadyHosted, capBacked);
         }
-        return mountSingleBlock(existingHost, blockItem, stack, level, pos, player, hand, hit, alreadyHosted);
+        return mountSingleBlock(existingHost, blockItem, stack, level, pos, player, hand, hit,
+                alreadyHosted, capBacked);
     }
 
     private static boolean mountSingleBlock(@Nullable SlabHostBlockEntity existingHost, BlockItem blockItem,
                                             ItemStack stack, Level level, BlockPos pos, Player player,
-                                            InteractionHand hand, BlockHitResult hit, boolean alreadyHosted) {
-        BlockState baseSlab = alreadyHosted && existingHost != null
-                ? existingHost.getBaseSlabState() : level.getBlockState(pos);
+                                            InteractionHand hand, BlockHitResult hit,
+                                            boolean alreadyHosted, boolean capBacked) {
+        BlockState baseSlab = capBacked
+                ? Blocks.AIR.defaultBlockState()
+                : (alreadyHosted && existingHost != null ? existingHost.getBaseSlabState() : level.getBlockState(pos));
 
         BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack,
                 new BlockHitResult(hit.getLocation(), Direction.UP, pos, false));
@@ -329,7 +385,8 @@ public class SlabHostBlock extends Block implements EntityBlock {
         }
 
         if (!level.isClientSide) {
-            SlabHostBlockEntity host = ensureHost(level, pos, baseSlab, alreadyHosted ? existingHost : null);
+            SlabHostBlockEntity host = ensureHost(level, pos, baseSlab,
+                    alreadyHosted ? existingHost : null, capBacked);
             if (host == null) return false;
             host.dropPlacedItems();
             host.setMountedState(placedState, null);
@@ -343,13 +400,15 @@ public class SlabHostBlock extends Block implements EntityBlock {
 
     private static boolean tryMountVerticalDouble(@Nullable SlabHostBlockEntity existingHost, BlockItem blockItem,
                                                   ItemStack stack, Level level, BlockPos pos, Player player,
-                                                  InteractionHand hand, BlockHitResult hit, boolean alreadyHosted) {
+                                                  InteractionHand hand, BlockHitResult hit,
+                                                  boolean alreadyHosted, boolean capBacked) {
         if (pos.getY() >= level.getMaxBuildHeight() - 2) return false;
         if (!level.getBlockState(pos.above(1)).canBeReplaced()) return false;
         if (!level.getBlockState(pos.above(2)).canBeReplaced()) return false;
 
-        BlockState baseSlab = alreadyHosted && existingHost != null
-                ? existingHost.getBaseSlabState() : level.getBlockState(pos);
+        BlockState baseSlab = capBacked
+                ? Blocks.AIR.defaultBlockState()
+                : (alreadyHosted && existingHost != null ? existingHost.getBaseSlabState() : level.getBlockState(pos));
 
         BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack,
                 new BlockHitResult(hit.getLocation(), Direction.UP, pos, false));
@@ -369,7 +428,8 @@ public class SlabHostBlock extends Block implements EntityBlock {
                 : lowerState;
 
         if (!level.isClientSide) {
-            SlabHostBlockEntity host = ensureHost(level, pos, baseSlab, alreadyHosted ? existingHost : null);
+            SlabHostBlockEntity host = ensureHost(level, pos, baseSlab,
+                    alreadyHosted ? existingHost : null, capBacked);
             if (host == null) return false;
             host.dropPlacedItems();
             host.setMountedTallState(lowerState, upperState, null);
@@ -383,18 +443,21 @@ public class SlabHostBlock extends Block implements EntityBlock {
 
     private static boolean tryMountBed(@Nullable SlabHostBlockEntity existingHost, Block block,
                                        ItemStack stack, Level level, BlockPos footPos, Player player,
-                                       boolean alreadyHosted) {
+                                       boolean alreadyHosted, boolean footCapBacked) {
         Direction facing = player.getDirection();
         BlockPos headPos = footPos.relative(facing);
 
         if (!level.getWorldBorder().isWithinBounds(headPos)) return false;
-        BlockState headBaseState = level.getBlockState(headPos);
-        if (!SlabDetector.isBottomSlab(level, headPos, headBaseState)) return false;
+        BlockState headStateExisting = level.getBlockState(headPos);
+        if (!SlabDetector.isHalfSurface(level, headPos, headStateExisting)) return false;
         if (!level.getBlockState(footPos.above(1)).canBeReplaced()) return false;
         if (!level.getBlockState(headPos.above(1)).canBeReplaced()) return false;
 
-        BlockState footBaseState = alreadyHosted && existingHost != null
-                ? existingHost.getBaseSlabState() : level.getBlockState(footPos);
+        boolean headCapBacked = SlabDetector.canStackOnCap(level, headPos, headStateExisting);
+        BlockState footBaseState = footCapBacked
+                ? Blocks.AIR.defaultBlockState()
+                : (alreadyHosted && existingHost != null ? existingHost.getBaseSlabState() : level.getBlockState(footPos));
+        BlockState headBaseState = headCapBacked ? Blocks.AIR.defaultBlockState() : headStateExisting;
 
         BlockState footState = block.defaultBlockState();
         BlockState headState = block.defaultBlockState();
@@ -412,8 +475,9 @@ public class SlabHostBlock extends Block implements EntityBlock {
         }
 
         if (!level.isClientSide) {
-            SlabHostBlockEntity footHost = ensureHost(level, footPos, footBaseState, alreadyHosted ? existingHost : null);
-            SlabHostBlockEntity headHost = ensureHost(level, headPos, headBaseState, null);
+            SlabHostBlockEntity footHost = ensureHost(level, footPos, footBaseState,
+                    alreadyHosted ? existingHost : null, footCapBacked);
+            SlabHostBlockEntity headHost = ensureHost(level, headPos, headBaseState, null, headCapBacked);
             if (footHost == null || headHost == null) return false;
 
             footHost.dropPlacedItems();
@@ -429,12 +493,15 @@ public class SlabHostBlock extends Block implements EntityBlock {
     }
 
     @Nullable
-    private static SlabHostBlockEntity ensureHost(Level level, BlockPos pos, BlockState baseSlab,
-                                                  @Nullable SlabHostBlockEntity existing) {
+    public static SlabHostBlockEntity ensureHost(Level level, BlockPos pos, BlockState baseSlab,
+                                                 @Nullable SlabHostBlockEntity existing, boolean capBacked) {
         if (existing != null) return existing;
         level.setBlock(pos, ModBlocks.SLAB_HOST.get().defaultBlockState(), Block.UPDATE_ALL);
         if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity created) {
-            created.setBaseSlabState(baseSlab);
+            created.setCapBacked(capBacked);
+            if (!capBacked) {
+                created.setBaseSlabState(baseSlab);
+            }
             return created;
         }
         return null;
@@ -467,9 +534,17 @@ public class SlabHostBlock extends Block implements EntityBlock {
     protected float getDestroyProgress(BlockState state, Player player, BlockGetter level, BlockPos pos) {
         if (level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
             HitResult hit = player.pick(player.blockInteractionRange(), 1.0F, false);
-            if (hit instanceof BlockHitResult bhr && bhr.getBlockPos().equals(pos)
-                    && (bhr.getLocation().y - pos.getY()) >= 0.49 && !host.getMountedState().isAir()) {
+            double hitY = (hit instanceof BlockHitResult bhr && bhr.getBlockPos().equals(pos))
+                    ? (bhr.getLocation().y - pos.getY())
+                    : 0.0;
+            if (hitY >= 0.49 && !host.getMountedState().isAir()) {
                 return host.getMountedState().getDestroyProgress(player, level, pos);
+            }
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null && !below.getMountedState().isAir()) {
+                    return below.getMountedState().getDestroyProgress(player, level, pos.below());
+                }
             }
             return host.getBaseSlabState().getDestroyProgress(player, level, pos);
         }
@@ -488,8 +563,17 @@ public class SlabHostBlock extends Block implements EntityBlock {
             if (hitY >= 0.49) {
                 return breakMountedPartOnly(host, level, pos, player);
             }
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null) {
+                    return breakMountedPartOnly(below, level, pos.below(), player);
+                }
+            }
             if (player.isCreative()) {
                 host.markSkipOnRemoveDrops();
+                if (!level.isClientSide) {
+                    host.cascadeClearCapBackedAbove(false);
+                }
             }
         }
         return super.onDestroyedByPlayer(state, level, pos, player, willHarvest, fluid);
@@ -497,13 +581,14 @@ public class SlabHostBlock extends Block implements EntityBlock {
 
     public static boolean breakMountedPartOnly(SlabHostBlockEntity host, Level level, BlockPos pos, Player player) {
         if (!level.isClientSide) {
+            boolean drop = !player.isCreative();
             if (!host.getMountedState().isAir()) {
-                if (!player.isCreative()) {
+                if (drop) {
                     host.dropMountedBlock(player, player.getMainHandItem());
                 }
-                host.clearMountedAndRestoreBase(true);
+                host.clearMountedAndRestoreBase(true, drop);
             } else if (!host.getPlacedItems().isEmpty()) {
-                if (!player.isCreative()) {
+                if (drop) {
                     host.dropPlacedItems();
                 } else {
                     host.getPlacedItems().clear();
@@ -517,20 +602,32 @@ public class SlabHostBlock extends Block implements EntityBlock {
     @Override
     protected void onRemove(BlockState state, Level level, BlockPos pos, BlockState newState, boolean movedByPiston) {
         if (!state.is(newState.getBlock()) && level.getBlockEntity(pos) instanceof SlabHostBlockEntity host) {
-            if (!host.shouldSkipOnRemoveDrops() && !level.isClientSide) {
-                host.dropBaseSlab(null, ItemStack.EMPTY);
-                host.dropMountedBlock(null, ItemStack.EMPTY);
-                host.dropPlacedItems();
-            }
-            if (!host.shouldSkipPartnerCleanup() && !level.isClientSide) {
-                SlabHostBlockEntity partner = host.getLinkedPartnerHost();
-                if (partner != null) {
-                    partner.markSkipPartnerCleanup();
-                    partner.markSkipOnRemoveDrops();
-                    partner.clearMountedAndRestoreBase(false);
+            if (!level.isClientSide) {
+                if (!host.shouldSkipOnRemoveDrops()) {
+                    host.dropBaseSlab(null, ItemStack.EMPTY);
+                    host.dropMountedBlock(null, ItemStack.EMPTY);
+                    host.dropPlacedItems();
+                }
+                if (!host.shouldSkipCascadeAbove()) {
+                    host.cascadeClearCapBackedAbove(!host.shouldSkipOnRemoveDrops());
+                }
+                if (!host.shouldSkipPartnerCleanup()) {
+                    SlabHostBlockEntity partner = host.getLinkedPartnerHost();
+                    if (partner != null) {
+                        partner.markSkipPartnerCleanup();
+                        partner.markSkipOnRemoveDrops();
+                        partner.clearMountedAndRestoreBase(false, !host.shouldSkipOnRemoveDrops());
+                    }
+                }
+                host.removeCapBlocks();
+                if (host.isCapBacked() && !host.shouldSkipBelowCapRestore()
+                        && newState.isAir()) {
+                    SlabHostBlockEntity below = host.getBelowHost();
+                    if (below != null && !below.getMountedState().isAir()) {
+                        below.syncCapBlocks();
+                    }
                 }
             }
-            host.removeCapBlocks();
         }
         super.onRemove(state, level, pos, newState, movedByPiston);
     }
@@ -544,6 +641,12 @@ public class SlabHostBlock extends Block implements EntityBlock {
                 }
                 if (!host.getPlacedItems().isEmpty()) {
                     return host.getPlacedItems().get(0).stack().copy();
+                }
+            }
+            if (host.isCapBacked()) {
+                SlabHostBlockEntity below = host.getBelowHost();
+                if (below != null && !below.getMountedState().isAir()) {
+                    return below.getMountedState().getCloneItemStack(target, level, pos.below(), player);
                 }
             }
             return host.getBaseSlabState().getCloneItemStack(target, level, pos, player);

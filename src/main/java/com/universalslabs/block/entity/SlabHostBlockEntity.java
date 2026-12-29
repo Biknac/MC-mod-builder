@@ -22,6 +22,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Containers;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
@@ -35,6 +36,7 @@ import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
@@ -43,6 +45,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class SlabHostBlockEntity extends BlockEntity {
+    private boolean capBacked = false;
     private BlockState baseSlabState = Blocks.STONE_SLAB.defaultBlockState();
     private BlockState mountedState = Blocks.AIR.defaultBlockState();
     private BlockState upperMountedState = Blocks.AIR.defaultBlockState();
@@ -56,6 +59,8 @@ public class SlabHostBlockEntity extends BlockEntity {
 
     private boolean skipOnRemoveDrops = false;
     private boolean skipPartnerCleanup = false;
+    private boolean skipBelowCapRestore = false;
+    private boolean skipCascadeAbove = false;
     private boolean updatingInternal = false;
     private boolean tickerFailed = false;
 
@@ -63,6 +68,7 @@ public class SlabHostBlockEntity extends BlockEntity {
         super(ModBlockEntities.SLAB_HOST.get(), pos, state);
     }
 
+    public boolean isCapBacked() { return capBacked; }
     public BlockState getBaseSlabState() { return baseSlabState; }
     public BlockState getMountedState() { return mountedState; }
     public BlockState getUpperMountedState() { return upperMountedState; }
@@ -71,8 +77,28 @@ public class SlabHostBlockEntity extends BlockEntity {
     public List<PlacedItem> getPlacedItems() { return placedItems; }
     public boolean shouldSkipOnRemoveDrops() { return skipOnRemoveDrops; }
     public boolean shouldSkipPartnerCleanup() { return skipPartnerCleanup; }
+    public boolean shouldSkipBelowCapRestore() { return skipBelowCapRestore; }
+    public boolean shouldSkipCascadeAbove() { return skipCascadeAbove; }
+
     public void markSkipOnRemoveDrops() { this.skipOnRemoveDrops = true; }
     public void markSkipPartnerCleanup() { this.skipPartnerCleanup = true; }
+    public void markSkipBelowCapRestore() { this.skipBelowCapRestore = true; }
+    public void markSkipCascadeAbove() { this.skipCascadeAbove = true; }
+
+    public void setCapBacked(boolean capBacked) {
+        this.capBacked = capBacked;
+        if (capBacked) {
+            this.baseSlabState = Blocks.AIR.defaultBlockState();
+        }
+        syncToClient();
+    }
+
+    @Nullable
+    public SlabHostBlockEntity getBelowHost() {
+        if (this.level == null) return null;
+        return this.level.getBlockEntity(this.worldPosition.below()) instanceof SlabHostBlockEntity below
+                ? below : null;
+    }
 
     @Nullable
     public SlabHostBlockEntity getLinkedPartnerHost() {
@@ -89,6 +115,31 @@ public class SlabHostBlockEntity extends BlockEntity {
     public void setBaseSlabState(BlockState state) {
         this.baseSlabState = state;
         syncToClient();
+    }
+
+    public VoxelShape getBaseShape(BlockGetter queryLevel, BlockPos pos, CollisionContext context, boolean collision) {
+        if (!capBacked) {
+            return collision
+                    ? baseSlabState.getCollisionShape(queryLevel, pos, context)
+                    : baseSlabState.getShape(queryLevel, pos, context);
+        }
+        if (queryLevel.getBlockEntity(pos.below()) instanceof SlabHostBlockEntity below
+                && !below.getMountedState().isAir()) {
+            VoxelShape belowMounted;
+            if (queryLevel instanceof Level lvl) {
+                try (var ignored = SlabDelegationContext.enterPair(lvl, below, below.getLinkedPartnerHost())) {
+                    belowMounted = collision
+                            ? below.getMountedState().getCollisionShape(lvl, pos.below(), context)
+                            : below.getMountedState().getShape(lvl, pos.below(), context);
+                }
+            } else {
+                belowMounted = collision
+                        ? below.getMountedState().getCollisionShape(queryLevel, pos.below(), context)
+                        : below.getMountedState().getShape(queryLevel, pos.below(), context);
+            }
+            return ShapeHelper.getUpperSlice(belowMounted);
+        }
+        return Shapes.empty();
     }
 
     public void setMountedState(BlockState state, @Nullable CompoundTag initialBeTag) {
@@ -114,11 +165,7 @@ public class SlabHostBlockEntity extends BlockEntity {
         updatingInternal = true;
         try {
             if (newState.isAir()) {
-                if (this.linkedPartnerPos != null) {
-                    clearMountedAndRestoreBase(true);
-                } else {
-                    clearMountedAndRestoreBase(false);
-                }
+                clearMountedAndRestoreBase(this.linkedPartnerPos != null, true);
                 return;
             }
             boolean sameBlock = this.mountedState.is(newState.getBlock());
@@ -277,16 +324,24 @@ public class SlabHostBlockEntity extends BlockEntity {
     }
 
     public void dropBaseSlab(@Nullable Entity breaker, ItemStack tool) {
+        if (capBacked) return;
         if (!(this.level instanceof ServerLevel serverLevel) || baseSlabState.isAir()) return;
         Block.dropResources(baseSlabState, serverLevel, worldPosition, null, breaker, tool);
     }
 
     public void clearMountedAndRestoreBase() {
-        clearMountedAndRestoreBase(true);
+        clearMountedAndRestoreBase(true, true);
     }
 
     public void clearMountedAndRestoreBase(boolean alsoClearPartner) {
+        clearMountedAndRestoreBase(alsoClearPartner, true);
+    }
+
+    public void clearMountedAndRestoreBase(boolean alsoClearPartner, boolean dropAbove) {
         if (this.level == null) return;
+
+        // First cascade upward so stacked capBacked hosts don't float after their support breaks
+        cascadeClearCapBackedAbove(dropAbove);
 
         SlabHostBlockEntity partner = alsoClearPartner ? getLinkedPartnerHost() : null;
         this.linkedPartnerPos = null;
@@ -299,24 +354,75 @@ public class SlabHostBlockEntity extends BlockEntity {
         if (partner != null) {
             partner.markSkipPartnerCleanup();
             partner.markSkipOnRemoveDrops();
-            partner.clearMountedAndRestoreBase(false);
+            partner.clearMountedAndRestoreBase(false, dropAbove);
         }
 
         if (placedItems.isEmpty()) {
-            this.skipOnRemoveDrops = true;
-            this.skipPartnerCleanup = true;
-            this.level.setBlock(this.worldPosition, this.baseSlabState, Block.UPDATE_ALL);
+            restoreCapOrBase();
         } else {
             syncToClient();
         }
     }
 
+    public void cascadeClearCapBackedAbove(boolean dropContents) {
+        if (this.level == null || this.level.isClientSide) return;
+        BlockPos abovePos = this.worldPosition.above();
+        if (abovePos.getY() >= level.getMaxBuildHeight()) return;
+        if (!(level.getBlockEntity(abovePos) instanceof SlabHostBlockEntity aboveHost)) return;
+        if (!aboveHost.isCapBacked()) return;
+
+        aboveHost.markSkipBelowCapRestore();
+        aboveHost.markSkipCascadeAbove();
+        aboveHost.markSkipOnRemoveDrops();
+
+        if (dropContents) {
+            aboveHost.dropMountedBlock(null, ItemStack.EMPTY);
+            aboveHost.dropPlacedItems();
+        }
+        aboveHost.cascadeClearCapBackedAbove(dropContents);
+        aboveHost.removeCapBlocks();
+
+        SlabHostBlockEntity partner = aboveHost.getLinkedPartnerHost();
+        if (partner != null) {
+            partner.markSkipPartnerCleanup();
+            partner.markSkipOnRemoveDrops();
+            partner.clearMountedAndRestoreBase(false, dropContents);
+        }
+
+        aboveHost.linkedPartnerPos = null;
+        aboveHost.mountedState = Blocks.AIR.defaultBlockState();
+        aboveHost.upperMountedState = Blocks.AIR.defaultBlockState();
+        aboveHost.mountedBlockEntity = null;
+        aboveHost.pendingBeTag = null;
+        level.setBlock(abovePos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+    }
+
+    public void restoreCapOrBase() {
+        if (this.level == null || this.level.isClientSide) return;
+        this.skipOnRemoveDrops = true;
+        this.skipPartnerCleanup = true;
+        this.skipCascadeAbove = true;
+
+        if (this.capBacked) {
+            this.skipBelowCapRestore = true;
+            SlabHostBlockEntity below = getBelowHost();
+            if (below != null && !below.getMountedState().isAir()) {
+                level.setBlock(worldPosition,
+                        ModBlocks.SLAB_CAP.get().defaultBlockState().setValue(SlabCapBlock.OFFSET, 1),
+                        Block.UPDATE_ALL);
+                below.syncCapBlocks();
+            } else {
+                level.setBlock(worldPosition, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+            }
+        } else {
+            level.setBlock(worldPosition, this.baseSlabState, Block.UPDATE_ALL);
+        }
+    }
+
     public void tryRestoreBaseIfEmpty() {
         if (this.level != null && !this.level.isClientSide && mountedState.isAir() && placedItems.isEmpty()) {
-            this.skipOnRemoveDrops = true;
-            this.skipPartnerCleanup = true;
             removeCapBlocks();
-            this.level.setBlock(this.worldPosition, this.baseSlabState, Block.UPDATE_ALL);
+            restoreCapOrBase();
         }
     }
 
@@ -349,6 +455,12 @@ public class SlabHostBlockEntity extends BlockEntity {
     private void syncSingleCap(BlockPos capPos, int offset, boolean needed) {
         if (this.level == null || capPos.getY() >= level.getMaxBuildHeight()) return;
         BlockState existing = level.getBlockState(capPos);
+
+        // Never overwrite a stacked capBacked SlabHostBlock occupying this cell
+        if (offset == 1 && level.getBlockEntity(capPos) instanceof SlabHostBlockEntity aboveHost
+                && aboveHost.isCapBacked()) {
+            return;
+        }
 
         if (needed) {
             BlockState desired = ModBlocks.SLAB_CAP.get().defaultBlockState().setValue(SlabCapBlock.OFFSET, offset);
@@ -408,6 +520,7 @@ public class SlabHostBlockEntity extends BlockEntity {
     @Override
     protected void saveAdditional(CompoundTag tag, HolderLookup.Provider registries) {
         super.saveAdditional(tag, registries);
+        tag.putBoolean("CapBacked", capBacked);
         tag.put("BaseSlab", NbtUtils.writeBlockState(baseSlabState));
         tag.put("MountedState", NbtUtils.writeBlockState(mountedState));
         tag.put("UpperMountedState", NbtUtils.writeBlockState(upperMountedState));
@@ -433,6 +546,8 @@ public class SlabHostBlockEntity extends BlockEntity {
     protected void loadAdditional(CompoundTag tag, HolderLookup.Provider registries) {
         super.loadAdditional(tag, registries);
         HolderGetter<Block> blockLookup = registries.lookupOrThrow(Registries.BLOCK);
+
+        this.capBacked = tag.getBoolean("CapBacked");
 
         if (tag.contains("BaseSlab", Tag.TAG_COMPOUND)) {
             this.baseSlabState = NbtUtils.readBlockState(blockLookup, tag.getCompound("BaseSlab"));

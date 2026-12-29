@@ -1,12 +1,15 @@
 package com.universalslabs.util;
 
 import com.universalslabs.ModConfig;
+import com.universalslabs.block.SlabCapBlock;
+import com.universalslabs.block.entity.SlabHostBlockEntity;
 import com.universalslabs.registry.ModBlocks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.DoorBlock;
@@ -56,6 +59,41 @@ public final class SlabDetector {
         }
 
         return false;
+    }
+
+    /**
+     * Returns true when a SlabCapBlock(offset=1) represents a flat half-height top surface
+     * (e.g. the upper half of a full block mounted on a bottom slab) that can support stacked blocks.
+     */
+    public static boolean canStackOnCap(BlockGetter level, BlockPos capPos, BlockState capState) {
+        if (!capState.is(ModBlocks.SLAB_CAP.get())) return false;
+        if (capState.getValue(SlabCapBlock.OFFSET) != 1) return false;
+        if (!(level.getBlockEntity(capPos.below()) instanceof SlabHostBlockEntity host)) return false;
+        if (host.getMountedState().isAir() || !host.getUpperMountedState().isAir()) return false;
+
+        VoxelShape mountedShape;
+        if (level instanceof Level lvl) {
+            try (var ignored = SlabDelegationContext.enterPair(lvl, host, host.getLinkedPartnerHost())) {
+                mountedShape = host.getMountedState().getShape(lvl, capPos.below());
+            }
+        } else {
+            mountedShape = host.getMountedState().getShape(level, capPos.below());
+        }
+
+        VoxelShape upperSlice = ShapeHelper.getUpperSlice(mountedShape);
+        if (upperSlice.isEmpty()) return false;
+        AABB bounds = upperSlice.bounds();
+        return bounds.minY <= 0.05
+                && bounds.maxY >= 0.40 && bounds.maxY <= 0.60
+                && bounds.minX <= 0.10 && bounds.maxX >= 0.90
+                && bounds.minZ <= 0.10 && bounds.maxZ >= 0.90;
+    }
+
+    /**
+     * Matches either a normal bottom slab OR a flat SlabCapBlock(offset=1) above a mounted block.
+     */
+    public static boolean isHalfSurface(BlockGetter level, BlockPos pos, BlockState state) {
+        return isBottomSlab(level, pos, state) || canStackOnCap(level, pos, state);
     }
 
     public static boolean isMountableBlock(Block block) {

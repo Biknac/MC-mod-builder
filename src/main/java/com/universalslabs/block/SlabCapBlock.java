@@ -1,8 +1,10 @@
 package com.universalslabs.block;
 
+import com.universalslabs.ModConfig;
 import com.universalslabs.block.entity.SlabHostBlockEntity;
 import com.universalslabs.util.ShapeHelper;
 import com.universalslabs.util.SlabDelegationContext;
+import com.universalslabs.util.SlabDetector;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
@@ -10,6 +12,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
@@ -46,6 +49,21 @@ public class SlabCapBlock extends Block {
     @Override
     protected RenderShape getRenderShape(BlockState state) {
         return RenderShape.INVISIBLE;
+    }
+
+    @Override
+    protected float getShadeBrightness(BlockState state, BlockGetter level, BlockPos pos) {
+        return 1.0F;
+    }
+
+    @Override
+    protected boolean propagatesSkylightDown(BlockState state, BlockGetter level, BlockPos pos) {
+        return true;
+    }
+
+    @Override
+    protected boolean useShapeForLightOcclusion(BlockState state) {
+        return false;
     }
 
     private BlockPos getAnchorPos(BlockState state, BlockPos pos) {
@@ -158,10 +176,49 @@ public class SlabCapBlock extends Block {
     protected ItemInteractionResult useItemOn(ItemStack stack, BlockState state, Level level, BlockPos pos,
                                               Player player, InteractionHand hand, BlockHitResult hit) {
         SlabHostBlockEntity host = getHost(level, state, pos);
-        if (host != null && !host.getMountedState().isAir()) {
-            return SlabHostBlock.interactWithMountedItemOn(host, stack, level,
-                    getAnchorPos(state, pos), player, hand, hit);
+        if (host == null || host.getMountedState().isAir()) {
+            return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
+
+        BlockPos anchor = getAnchorPos(state, pos);
+
+        // 1. Always let the mounted block (chests, furnaces, doors, levers, etc.) handle the click first
+        ItemInteractionResult mountedRes = SlabHostBlock.interactWithMountedItemOn(
+                host, stack, level, anchor, player, hand, hit);
+        if (mountedRes != ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION) {
+            return mountedRes;
+        }
+
+        if (hand == InteractionHand.MAIN_HAND) {
+            InteractionResult noItemRes = SlabHostBlock.interactWithMountedWithoutItem(
+                    host, level, anchor, player, hit);
+            if (noItemRes.consumesAction()) {
+                return ItemInteractionResult.sidedSuccess(level.isClientSide);
+            }
+        }
+
+        // 2. If the mounted block did not consume the click and the player clicked its flat top (y + 1.5),
+        //    upgrade this cap into a capBacked SlabHostBlock so blocks/items stack flush with zero air gap
+        if (hit.getDirection() == Direction.UP && !stack.isEmpty() && SlabDetector.canStackOnCap(level, pos, state)) {
+            if (stack.getItem() instanceof BlockItem blockItem && SlabDetector.isMountableBlock(blockItem.getBlock())) {
+                if (!ModConfig.REQUIRE_SNEAK_FOR_BLOCKS.get() || player.isShiftKeyDown()) {
+                    boolean mounted = SlabHostBlock.tryMountOnCap(blockItem, stack, level, pos, player, hand, hit);
+                    return mounted
+                            ? ItemInteractionResult.sidedSuccess(level.isClientSide)
+                            : ItemInteractionResult.FAIL;
+                }
+            } else if (!ModConfig.REQUIRE_SNEAK_FOR_ITEMS.get()) {
+                if (!level.isClientSide) {
+                    SlabHostBlockEntity capHost = SlabHostBlock.ensureHost(
+                            level, pos, Blocks.AIR.defaultBlockState(), null, true);
+                    if (capHost != null) {
+                        SlabHostBlock.placeLooseItem(capHost, stack, pos, hit.getLocation(), player);
+                    }
+                }
+                return ItemInteractionResult.sidedSuccess(level.isClientSide);
+            }
+        }
+
         return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
     }
 
