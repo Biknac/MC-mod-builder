@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "universalslabs:block/invisible"
+    }
+  }
+}

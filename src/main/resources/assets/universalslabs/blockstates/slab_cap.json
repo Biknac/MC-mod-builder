@@ -1,0 +1,10 @@
+{
+  "variants": {
+    "offset=1": {
+      "model": "universalslabs:block/invisible"
+    },
+    "offset=2": {
+      "model": "universalslabs:block/invisible"
+    }
+  }
+}
